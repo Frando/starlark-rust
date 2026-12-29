@@ -18,10 +18,12 @@
 // https://github.com/rust-lang/rust-clippy/issues/11142
 #![allow(clippy::needless_borrow)]
 
+use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use either::Either;
 use num_bigint::BigInt;
+use serde_json::value::RawValue;
 use starlark_derive::starlark_module;
 
 use crate as starlark;
@@ -35,6 +37,7 @@ use crate::values::FrozenValue;
 use crate::values::Heap;
 use crate::values::Value;
 use crate::values::dict::AllocDict;
+use crate::values::list::AllocList;
 use crate::values::type_repr::StarlarkTypeRepr;
 use crate::values::types::int::int_or_big::StarlarkInt;
 
@@ -208,6 +211,45 @@ impl AllocFrozenValue for serde_json::Value {
     }
 }
 
+/// Arrays and objects nested deeper than this are refused.
+const MAX_DECODE_DEPTH: usize = 128;
+
+/// Decodes from the text of each value, so that an integer of any size stays
+/// an integer: `serde_json::Value` turns one beyond 64 bits into a float.
+fn decode_raw<'v>(raw: &RawValue, depth: usize, heap: Heap<'v>) -> anyhow::Result<Value<'v>> {
+    let text = raw.get();
+    match text.as_bytes().first() {
+        Some(b'[' | b'{') if depth == MAX_DECODE_DEPTH => Err(anyhow::anyhow!(
+            "JSON is nested deeper than {MAX_DECODE_DEPTH} levels"
+        )),
+        Some(b'[') => {
+            let items = serde_json::from_str::<Vec<&RawValue>>(text)?
+                .into_iter()
+                .map(|x| decode_raw(x, depth + 1, heap))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            Ok(heap.alloc(AllocList(items)))
+        }
+        Some(b'{') => {
+            // Keys in order and the last of equal keys, as `serde_json::Map`.
+            let entries = serde_json::from_str::<BTreeMap<String, &RawValue>>(text)?
+                .into_iter()
+                .map(|(k, x)| Ok((k, decode_raw(x, depth + 1, heap)?)))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            Ok(heap.alloc(AllocDict(entries)))
+        }
+        Some(b'-' | b'0'..=b'9') if text.contains(['.', 'e', 'E']) => {
+            let x: f64 = text.parse()?;
+            if x.is_finite() {
+                Ok(heap.alloc(x))
+            } else {
+                Err(anyhow::anyhow!("JSON number is out of range: {text}"))
+            }
+        }
+        Some(b'-' | b'0'..=b'9') => Ok(heap.alloc(StarlarkInt::from(BigInt::from_str(text)?))),
+        _ => Ok(heap.alloc(serde_json::from_str::<serde_json::Value>(text)?)),
+    }
+}
+
 pub(crate) fn json(globals: &mut GlobalsBuilder) {
     #[starlark_module]
     fn json_members(globals: &mut GlobalsBuilder) {
@@ -219,7 +261,7 @@ pub(crate) fn json(globals: &mut GlobalsBuilder) {
             #[starlark(require = pos)] x: &str,
             heap: Heap<'v>,
         ) -> anyhow::Result<Value<'v>> {
-            Ok(heap.alloc(serde_json::from_str::<serde_json::Value>(x)?))
+            decode_raw(serde_json::from_str(x)?, 0, heap)
         }
     }
 
@@ -333,94 +375,39 @@ mod tests {
             "json.decode(json.encode(340282366920938463463374607431768211455))",
         );
 
-        // 2^128 (first number requiring more than 128 bits)
-        a.eq(
+        // 2^128 and more: decoded exactly, refused by `json.encode`.
+        for n in [
             "340282366920938463463374607431768211456",
-            "json.decode('340282366920938463463374607431768211456')",
-        );
-        a.eq(
-            "340282366920938463463374607431768211456",
-            "json.decode(json.encode(340282366920938463463374607431768211456))",
-        );
-
-        // Beyond 128-bit: 2^200
-        a.eq(
+            "-340282366920938463463374607431768211456",
             "1606938044258990275541962092341162602522202993782792835301376",
-            "json.decode('1606938044258990275541962092341162602522202993782792835301376')",
-        );
-        a.eq(
-            "1606938044258990275541962092341162602522202993782792835301376",
-            "json.decode(json.encode(1606938044258990275541962092341162602522202993782792835301376))"
-        );
+            "-115792089237316195423570985008687907853269984665640564039457584007913129639936",
+        ] {
+            a.eq(n, &format!("json.decode('{n}')"));
+            a.fail(&format!("json.encode({n})"), "does not fit 128 bits");
+        }
 
-        // 2^256 - extremely large number
-        a.eq(
-            "115792089237316195423570985008687907853269984665640564039457584007913129639936",
-            "json.decode('115792089237316195423570985008687907853269984665640564039457584007913129639936')"
-        );
-        a.eq(
-            "115792089237316195423570985008687907853269984665640564039457584007913129639936",
-            "json.decode(json.encode(115792089237316195423570985008687907853269984665640564039457584007913129639936))"
-        );
-
-        // Test negative 128-bit and beyond numbers
-
-        // -(2^100)
-        a.eq(
-            "-1267650600228229401496703205376",
-            "json.decode('-1267650600228229401496703205376')",
-        );
+        // Negative numbers within 128 bits.
         a.eq(
             "-1267650600228229401496703205376",
             "json.decode(json.encode(-1267650600228229401496703205376))",
         );
+    }
 
-        // -(2^128)
+    #[test]
+    fn test_json_numbers_keep_their_value() {
+        let a = Assert::new();
+        // 2^70 stays an integer, not only an equal float.
+        a.eq("'int'", "type(json.decode('1180591620717411303424'))");
         a.eq(
-            "-340282366920938463463374607431768211456",
-            "json.decode('-340282366920938463463374607431768211456')",
+            "'[1180591620717411303424]'",
+            "json.encode(json.decode('[1180591620717411303424]'))",
         );
-        a.eq(
-            "-340282366920938463463374607431768211456",
-            "json.decode(json.encode(-340282366920938463463374607431768211456))",
-        );
-
-        // -(2^200)
-        a.eq(
-            "-1606938044258990275541962092341162602522202993782792835301376",
-            "json.decode('-1606938044258990275541962092341162602522202993782792835301376')",
-        );
-        a.eq(
-            "-1606938044258990275541962092341162602522202993782792835301376",
-            "json.decode(json.encode(-1606938044258990275541962092341162602522202993782792835301376))"
-        );
-
-        // -(2^256)
-        a.eq(
-            "-115792089237316195423570985008687907853269984665640564039457584007913129639936",
-            "json.decode('-115792089237316195423570985008687907853269984665640564039457584007913129639936')"
-        );
-        a.eq(
-            "-115792089237316195423570985008687907853269984665640564039457584007913129639936",
-            "json.decode(json.encode(-115792089237316195423570985008687907853269984665640564039457584007913129639936))"
-        );
-
-        // Test extremely large numbers beyond typical use cases
-
-        // 2^512 - cryptocurrency/cryptographic scale number
-        let large_512bit = "13407807929942597099574024998205846127479365820592393377723561443721764030073546976801874298166903427690031858186486050853753882811946569946433649006084096";
-        a.eq(large_512bit, &format!("json.decode('{large_512bit}')"));
-        a.eq(
-            large_512bit,
-            &format!("json.decode(json.encode({large_512bit}))"),
-        );
-
-        // Test large decimal with many digits (308 digits - close to f64 limit but still manageable)
-        let large_number = "10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
-        a.eq(large_number, &format!("json.decode('{large_number}')"));
-        a.eq(
-            large_number,
-            &format!("json.decode(json.encode({large_number}))"),
-        );
+        a.eq("'float'", "type(json.decode('0.1'))");
+        a.eq("'0.1'", "json.encode(json.decode('0.1'))");
+        a.eq("'0'", "json.encode(json.decode('-0'))");
+        a.eq("'-0.0'", "str(json.decode('-0.0'))");
+        a.fail("json.decode('1e400')", "out of range");
+        a.fail("json.decode('[' * 200 + ']' * 200)", "nested deeper");
+        a.fail("json.encode(1 << 128)", "does not fit 128 bits");
     }
 }

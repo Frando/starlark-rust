@@ -21,7 +21,6 @@ mod convert;
 
 use std::cmp::Ordering;
 use std::hash::Hash;
-use std::str::FromStr;
 
 use allocative::Allocative;
 use num_bigint::BigInt;
@@ -140,17 +139,21 @@ impl Serialize for StarlarkBigInt {
     where
         S: serde::Serializer,
     {
-        // Always serialize as a number, prefer i64 if it fits, otherwise u64
+        // Always serialize as a number, in the smallest type that holds it.
+        // What `serde_json` cannot write exactly is an error, not a float.
         if let Some(i) = self.value.to_i64() {
             serializer.serialize_i64(i)
         } else if let Some(u) = self.value.to_u64() {
             serializer.serialize_u64(u)
+        } else if let Some(i) = self.value.to_i128() {
+            serializer.serialize_i128(i)
+        } else if let Some(u) = self.value.to_u128() {
+            serializer.serialize_u128(u)
         } else {
-            let number_str = self.value.to_string();
-            let number = serde_json::Number::from_str(&number_str).map_err(|e| {
-                serde::ser::Error::custom(format!("Failed to create JSON number: {}", e))
-            })?;
-            number.serialize(serializer)
+            Err(serde::ser::Error::custom(format!(
+                "integer does not fit 128 bits: {}",
+                self.value
+            )))
         }
     }
 }
